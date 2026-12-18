@@ -47,9 +47,11 @@ export { clearApiKeyCache } from "./provider-composer.ts";
  */
 export class ModelRegistry {
 	private readonly runtime: ModelRuntime;
+	private readonly owner: object | undefined;
 
-	constructor(runtime: ModelRuntime) {
+	constructor(runtime: ModelRuntime, owner?: object) {
 		this.runtime = runtime;
+		this.owner = owner;
 	}
 
 	/** Reload models.json asynchronously. Await before making synchronous registry reads. */
@@ -136,7 +138,7 @@ export class ModelRegistry {
 
 	/** Stream with provider-neutral options and request-time authentication. */
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
-		return this.runtime.streamSimple(model, context, options);
+		return this.runtime.streamSimpleForOwner(model, context, options, this.owner);
 	}
 
 	complete<TApi extends Api>(
@@ -223,11 +225,11 @@ export class ModelRegistry {
 	}
 
 	registerVirtualModel(definition: VirtualModelDefinition): void {
-		this.runtime.registerVirtualModel(definition);
+		this.runtime.registerVirtualModel(definition, this.owner);
 	}
 
 	unregisterVirtualModel(providerName: string, id: string): void {
-		this.runtime.unregisterVirtualModel(providerName, id);
+		this.runtime.unregisterVirtualModel(providerName, id, this.owner);
 	}
 
 	getRegisteredProviderConfig(providerName: string): ProviderConfigInput | undefined {

@@ -10,10 +10,14 @@ import {
 	type Model,
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { ExtensionFactory } from "../src/core/extensions/index.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { getBranchSelection, type ModelRouteRequest, type VirtualModelDefinition } from "../src/core/virtual-models.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
@@ -439,5 +443,378 @@ describe("createAgentSession with virtual models", () => {
 
 		await session.prompt("again");
 		expect(lastModelChange()).toMatchObject({ provider: "faux", modelId: "small" });
+	});
+});
+
+// Regression tests for #12770: shared ModelRuntime virtual model ownership across dispose and reload.
+describe("shared ModelRuntime virtual model ownership (#12770)", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "pi-virtual-model-owners-"));
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	async function createBareRuntime() {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsStore: new InMemoryModelsStore(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const faux = fauxProvider({
+			models: [
+				{ id: "small", contextWindow: 1000, maxTokens: 100, input: ["text"] },
+				{ id: "large", contextWindow: 50_000, maxTokens: 5000, input: ["text", "image"], reasoning: true },
+			],
+		});
+		runtime.registerNativeProvider(faux.provider);
+		await runtime.refresh({ allowNetwork: false });
+		return { runtime, faux };
+	}
+
+	async function openExtensionSession(
+		runtime: ModelRuntime,
+		cwd: string,
+		extensionFactories: ExtensionFactory[],
+		options?: { model?: Model<string> },
+	) {
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir: tempDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			extensionFactories,
+		});
+		await resourceLoader.reload();
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			settingsManager,
+			sessionManager,
+			resourceLoader,
+			model: options?.model,
+		});
+		onTestFinished(() => session.dispose());
+		return { session, resourceLoader, sessionManager };
+	}
+
+	function aliasExtension(
+		targetModelId: "small" | "large",
+		onRoute?: (cwd: string) => void,
+		captureUnregister?: (unregister: () => void) => void,
+	): ExtensionFactory {
+		return (pi) => {
+			pi.registerVirtualModel({
+				provider: "router",
+				id: "auto",
+				name: `Auto (${targetModelId})`,
+				thinkingLevels: ["off", "high"],
+				route(_request, ctx) {
+					onRoute?.(ctx.cwd);
+					return { model: ctx.modelRegistry.find("faux", targetModelId)!, thinkingLevel: "off" };
+				},
+			});
+			captureUnregister?.(() => pi.unregisterVirtualModel("router", "auto"));
+		};
+	}
+
+	it("restores the parent session's virtual model when a child session on the same ModelRuntime is disposed", async () => {
+		const { runtime, faux } = await createBareRuntime();
+		faux.setResponses([fauxAssistantMessage("from parent")]);
+		const parentDir = join(tempDir, "parent");
+		const childDir = join(tempDir, "child");
+		const routedCwds: string[] = [];
+
+		const { session: parent } = await openExtensionSession(runtime, parentDir, [
+			aliasExtension("large", (cwd) => routedCwds.push(cwd)),
+		]);
+		const { session: child } = await openExtensionSession(runtime, childDir, [
+			aliasExtension("small", (cwd) => routedCwds.push(cwd)),
+		]);
+
+		child.dispose();
+
+		// Direct resolveModel after child.dispose() must restore parent's registration instead of throwing stale ctx.
+		const virtual = runtime.getModel("router", "auto")!;
+		expect(virtual.name).toBe("Auto (large)");
+		const resolved = await runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
+		expect(routedCwds).toEqual([parentDir]);
+
+		// Parent session continues routing cleanly.
+		await parent.setModel(virtual);
+		await parent.prompt("hello");
+		expect(parent.messages.at(-1)).toMatchObject({ role: "assistant", model: "large", stopReason: "stop" });
+
+		// Disposing the last owner removes the virtual model cleanly.
+		parent.dispose();
+		expect(runtime.getModel("router", "auto")).toBeUndefined();
+		await expect(runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" })).rejects.toThrow(
+			"is not registered",
+		);
+	});
+
+	it("routes each concurrent session through its own virtual model registration and context", async () => {
+		const { runtime, faux } = await createBareRuntime();
+		faux.setResponses([
+			fauxAssistantMessage("parent reply"),
+			fauxAssistantMessage("child reply"),
+			fauxAssistantMessage("direct parent reply"),
+		]);
+		const parentDir = join(tempDir, "parent");
+		const childDir = join(tempDir, "child");
+		const routedCwds: string[] = [];
+
+		const { session: parent } = await openExtensionSession(runtime, parentDir, [
+			aliasExtension("large", (cwd) => routedCwds.push(`parent:${cwd}`)),
+		]);
+		const { session: child } = await openExtensionSession(runtime, childDir, [
+			aliasExtension("small", (cwd) => routedCwds.push(`child:${cwd}`)),
+		]);
+
+		const virtual = runtime.getModel("router", "auto")!;
+		await parent.setModel(virtual);
+		await child.setModel(virtual);
+
+		await parent.prompt("hi from parent");
+		await child.prompt("hi from child");
+
+		// Extension direct streamSimple via parent's ModelRegistry also uses parent's owner.
+		const directMsg = await parent.extensionRunner
+			.getModelRegistry()
+			.streamSimple(virtual, { messages: [{ role: "user", content: "direct", timestamp: 1 }] })
+			.result();
+
+		expect(parent.messages.at(-1)).toMatchObject({ role: "assistant", model: "large" });
+		expect(child.messages.at(-1)).toMatchObject({ role: "assistant", model: "small" });
+		expect(directMsg).toMatchObject({ role: "assistant", model: "large" });
+		expect(routedCwds).toEqual([`parent:${parentDir}`, `child:${childDir}`, `parent:${parentDir}`]);
+	});
+
+	it("keeps the child registration active when the parent session is disposed first", async () => {
+		const { runtime } = await createBareRuntime();
+		const { session: parent } = await openExtensionSession(runtime, join(tempDir, "parent"), [
+			aliasExtension("large"),
+		]);
+		await openExtensionSession(runtime, join(tempDir, "child"), [aliasExtension("small")]);
+
+		parent.dispose();
+
+		const virtual = runtime.getModel("router", "auto")!;
+		expect(virtual.name).toBe("Auto (small)");
+		const resolved = await runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("small");
+	});
+
+	it("restores the parent registration when a child explicitly unregisters its virtual model", async () => {
+		const { runtime } = await createBareRuntime();
+		let unregisterChild = () => {};
+		await openExtensionSession(runtime, join(tempDir, "parent"), [aliasExtension("large")]);
+		await openExtensionSession(runtime, join(tempDir, "child"), [
+			aliasExtension("small", undefined, (fn) => {
+				unregisterChild = fn;
+			}),
+		]);
+
+		unregisterChild();
+
+		const virtual = runtime.getModel("router", "auto")!;
+		expect(virtual.name).toBe("Auto (large)");
+		const resolved = await runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
+	});
+
+	it("replaces virtual models without a gap on reload and removes them when the extension is gone", async () => {
+		const { runtime } = await createBareRuntime();
+		let includeExtension = true;
+		let target: "small" | "large" = "small";
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: tempDir,
+			agentDir: tempDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			extensionFactories: [
+				(pi) => {
+					if (!includeExtension) return;
+					const currentTarget = target;
+					pi.registerVirtualModel({
+						provider: "router",
+						id: "auto",
+						name: `Auto (${currentTarget})`,
+						thinkingLevels: ["off"],
+						route(_request, ctx) {
+							return { model: ctx.modelRegistry.find("faux", currentTarget)!, thinkingLevel: "off" };
+						},
+					});
+				},
+			],
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			settingsManager,
+			sessionManager: SessionManager.inMemory(tempDir),
+			resourceLoader,
+		});
+		onTestFinished(() => session.dispose());
+		await session.bindExtensions({});
+		await session.setModel(runtime.getModel("router", "auto")!);
+
+		// Reload with updated virtual model: model stays registered during reload and resolves with new runner.
+		target = "large";
+		let presentBeforeSessionStart = false;
+		await session.reload({
+			beforeSessionStart: () => {
+				presentBeforeSessionStart = runtime.getModel("router", "auto") !== undefined;
+			},
+		});
+		expect(presentBeforeSessionStart).toBe(true);
+		const reloadedModel = runtime.getModel("router", "auto")!;
+		expect(reloadedModel.name).toBe("Auto (large)");
+		const resolved = await runtime.resolveModel(reloadedModel, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
+
+		// Reload after removing the extension: stale entry is released cleanly.
+		includeExtension = false;
+		await session.reload();
+		expect(runtime.getModel("router", "auto")).toBeUndefined();
+	});
+
+	it("tracks virtual models registered during createAgentSessionServices through session dispose", async () => {
+		const { runtime } = await createBareRuntime();
+		const services = await createAgentSessionServices({
+			cwd: join(tempDir, "svc-parent"),
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				extensionFactories: [aliasExtension("large")],
+			},
+		});
+		const { session: parent } = await createAgentSessionFromServices({
+			services,
+			sessionManager: SessionManager.inMemory(services.cwd),
+		});
+		onTestFinished(() => parent.dispose());
+
+		const { session: child } = await openExtensionSession(runtime, join(tempDir, "svc-child"), [
+			aliasExtension("small"),
+		]);
+		child.dispose();
+
+		const virtual = runtime.getModel("router", "auto")!;
+		expect(virtual.name).toBe("Auto (large)");
+		const resolved = await runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
+
+		parent.dispose();
+		expect(runtime.getModel("router", "auto")).toBeUndefined();
+	});
+
+	it("restores an SDK-registered unowned virtual model after a session owner disposes", async () => {
+		const { runtime } = await createBareRuntime();
+		const large = runtime.getModel("faux", "large")!;
+		runtime.registerVirtualModel({
+			provider: "router",
+			id: "auto",
+			name: "SDK Auto",
+			thinkingLevels: ["off"],
+			route: () => ({ model: large, thinkingLevel: "off" }),
+		});
+
+		const { session: child } = await openExtensionSession(runtime, join(tempDir, "child"), [aliasExtension("small")]);
+		expect(runtime.getModel("router", "auto")?.name).toBe("Auto (small)");
+
+		child.dispose();
+
+		const restored = runtime.getModel("router", "auto")!;
+		expect(restored.name).toBe("SDK Auto");
+		const resolved = await runtime.resolveModel(restored, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
+	});
+
+	it("replaces an owner's previous registration without leaving duplicate stack entries", async () => {
+		const { runtime } = await createBareRuntime();
+		const small = runtime.getModel("faux", "small")!;
+		const large = runtime.getModel("faux", "large")!;
+		const ownerA = {};
+		const ownerB = {};
+
+		runtime.registerVirtualModel(
+			{
+				provider: "router",
+				id: "auto",
+				name: "A1",
+				thinkingLevels: ["off"],
+				route: () => ({ model: small, thinkingLevel: "off" }),
+			},
+			ownerA,
+		);
+		runtime.registerVirtualModel(
+			{
+				provider: "router",
+				id: "auto",
+				name: "B1",
+				thinkingLevels: ["off"],
+				route: () => ({ model: large, thinkingLevel: "off" }),
+			},
+			ownerB,
+		);
+		runtime.registerVirtualModel(
+			{
+				provider: "router",
+				id: "auto",
+				name: "A2",
+				thinkingLevels: ["off"],
+				route: () => ({ model: small, thinkingLevel: "off" }),
+			},
+			ownerA,
+		);
+
+		expect(runtime.getModel("router", "auto")?.name).toBe("A2");
+		runtime.releaseVirtualModels(ownerA);
+		expect(runtime.getModel("router", "auto")?.name).toBe("B1");
+		runtime.releaseVirtualModels(ownerB);
+		expect(runtime.getModel("router", "auto")).toBeUndefined();
+	});
+
+	it("releases the invalidated runner's virtual model if reload throws before rebuilding", async () => {
+		const { runtime } = await createBareRuntime();
+		await openExtensionSession(runtime, join(tempDir, "parent"), [aliasExtension("large")]);
+		const { session: child, resourceLoader: childLoader } = await openExtensionSession(
+			runtime,
+			join(tempDir, "child"),
+			[aliasExtension("small")],
+		);
+
+		childLoader.reload = async () => {
+			throw new Error("reload failed");
+		};
+		await expect(child.reload()).rejects.toThrow("reload failed");
+
+		const virtual = runtime.getModel("router", "auto")!;
+		expect(virtual.name).toBe("Auto (large)");
+		const resolved = await runtime.resolveModel(virtual, [], { reason: "user", thinkingLevel: "off" });
+		expect(resolved.model.id).toBe("large");
 	});
 });

@@ -421,7 +421,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (options?.sessionId === sessionManager.getSessionId()) {
 				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
-			return modelRuntime.streamSimple(model, context, requestOptions);
+			return modelRuntime.streamSimpleForOwner(
+				model,
+				context,
+				requestOptions,
+				extensionRunnerRef.current?.getRuntime(),
+			);
 		},
 		onPayload: transformProviderPayload,
 		onResponse: handleProviderResponse,

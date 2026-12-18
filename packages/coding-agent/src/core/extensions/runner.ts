@@ -864,6 +864,10 @@ export class ExtensionRunner {
 		return this.modelRegistry;
 	}
 
+	getRuntime(): ExtensionRuntime {
+		return this.runtime;
+	}
+
 	getRegisteredCommands(): ResolvedCommand[] {
 		this.commandDiagnostics = [];
 		return this.resolveRegisteredCommands();

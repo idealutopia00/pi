@@ -91,6 +91,7 @@ import {
 	type ExtensionErrorListener,
 	type ExtensionMode,
 	ExtensionRunner,
+	type ExtensionRuntime,
 	type ExtensionUIContext,
 	type InputSource,
 	type MessageEndEvent,
@@ -479,6 +480,7 @@ export class AgentSession {
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
+	private _extensionRuntime!: ExtensionRuntime;
 	private _turnIndex = 0;
 	private readonly _entryIdsByMessage = new WeakMap<object, string>();
 	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
@@ -645,6 +647,7 @@ export class AgentSession {
 					reason: "direct",
 					thinkingLevel: this.thinkingLevel,
 					signal,
+					owner: this._extensionRuntime,
 				})
 			: { model: selectedModel, thinkingLevel: this.thinkingLevel };
 		if (this.agent.streamFunction === streamSimple) {
@@ -941,6 +944,7 @@ export class AgentSession {
 				signal,
 				failed,
 				state,
+				owner: this._extensionRuntime,
 			});
 			if (route.state !== undefined && route.state !== state) {
 				const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
@@ -1543,6 +1547,7 @@ export class AgentSession {
 		this._extensionRunner.invalidate(
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
+		this._modelRuntime.releaseVirtualModels(this._extensionRuntime);
 		this._disconnectFromAgent();
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
@@ -3761,11 +3766,11 @@ export class AgentSession {
 					this._refreshCurrentModelFromRegistry();
 				},
 				registerVirtualModel: (definition) => {
-					this._modelRuntime.registerVirtualModel(definition);
+					this._modelRuntime.registerVirtualModel(definition, runner.getRuntime());
 					this._refreshCurrentModelFromRegistry();
 				},
 				unregisterVirtualModel: (provider, id) => {
-					this._modelRuntime.unregisterVirtualModel(provider, id);
+					this._modelRuntime.unregisterVirtualModel(provider, id, runner.getRuntime());
 					this._refreshCurrentModelFromRegistry();
 				},
 			},
@@ -3914,12 +3919,13 @@ export class AgentSession {
 			}
 		}
 
+		this._extensionRuntime = extensionsResult.runtime;
 		this._extensionRunner = new ExtensionRunner(
 			extensionsResult.extensions,
 			extensionsResult.runtime,
 			this._cwd,
 			this.sessionManager,
-			new ModelRegistry(this._modelRuntime),
+			new ModelRegistry(this._modelRuntime, extensionsResult.runtime),
 		);
 		if (this._extensionRunnerRef) {
 			this._extensionRunnerRef.current = this._extensionRunner;
@@ -3946,32 +3952,42 @@ export class AgentSession {
 		}
 
 		const oldRunner = this._extensionRunner;
+		const oldVirtualModelOwner = this._extensionRuntime;
 		const previousFlagValues = oldRunner.getFlagValues();
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
 		oldRunner.invalidate();
-		const getDefaultTools = () =>
-			this._usesDefaultTools
-				? applyToolModifiers(
-						this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
-						this._defaultToolModifiers,
-					)
-				: [];
-		const previousDefaultTools = new Set(getDefaultTools());
-		await this.settingsManager.reload();
-		this.syncQueueModesFromSettings();
-		resetApiProviders();
-		await this._resourceLoader.reload();
-		// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
-		// during the session stay disabled unless the setting newly adds them.
-		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
-		// Tools the new extensions register later, such as MCP tools, are pending until then.
-		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
-		this._restoredToolNames = new Set(this.getActiveToolNames());
-		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
-			flagValues: previousFlagValues,
-			includeAllExtensionTools: true,
-		});
+		try {
+			const getDefaultTools = () =>
+				this._usesDefaultTools
+					? applyToolModifiers(
+							this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
+							this._defaultToolModifiers,
+						)
+					: [];
+			const previousDefaultTools = new Set(getDefaultTools());
+			await this.settingsManager.reload();
+			this.syncQueueModesFromSettings();
+			resetApiProviders();
+			await this._resourceLoader.reload();
+			// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
+			// during the session stay disabled unless the setting newly adds them.
+			const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
+			// Tools the new extensions register later, such as MCP tools, are pending until then.
+			for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
+			this._restoredToolNames = new Set(this.getActiveToolNames());
+			this._buildRuntime({
+				activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+				flagValues: previousFlagValues,
+				includeAllExtensionTools: true,
+			});
+		} finally {
+			// Release old virtual models only after the new runner registers replacements so the
+			// model does not disappear mid-reload; if reload threw, release the invalidated owner.
+			if (this._extensionRunner === oldRunner || this._extensionRuntime !== oldVirtualModelOwner) {
+				this._modelRuntime.releaseVirtualModels(oldVirtualModelOwner);
+				this._refreshCurrentModelFromRegistry();
+			}
+		}
 
 		if (this._extensionsBound) {
 			await options?.beforeSessionStart?.();

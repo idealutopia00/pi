@@ -96,6 +96,7 @@ import {
 } from "./virtual-models.ts";
 
 interface RegisteredVirtualModel {
+	owner: object | undefined;
 	model: Model<Api>;
 	route: VirtualModelDefinition["route"];
 }
@@ -179,8 +180,12 @@ export class ModelRuntime implements Models {
 	private readonly builtins = new Map<string, Provider>();
 	private readonly nativeExtensionProviders = new Map<string, Provider>();
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
-	/** Virtual models by provider id, then model id. */
-	private readonly virtualModels = new Map<string, Map<string, RegisteredVirtualModel>>();
+	/**
+	 * Virtual model registration stacks by provider id, then model id.
+	 * The last entry is active (latest registration wins); earlier entries are restored when a
+	 * later owner unregisters or releases its registrations (#12770).
+	 */
+	private readonly virtualModels = new Map<string, Map<string, RegisteredVirtualModel[]>>();
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
@@ -304,7 +309,9 @@ export class ModelRuntime implements Models {
 	/** Returns the provider without virtual models, or undefined when only virtual models define it. */
 	private recomposeProvider(providerId: string): Provider | undefined {
 		const provider = this.composeProvider(providerId);
-		const virtualModels = [...(this.virtualModels.get(providerId)?.values() ?? [])].map((entry) => entry.model);
+		const virtualModels = [...(this.virtualModels.get(providerId)?.values() ?? [])].map(
+			(stack) => stack[stack.length - 1].model,
+		);
 		if (virtualModels.length > 0) this.models.setProvider(withVirtualModels(providerId, provider, virtualModels));
 		else if (provider) this.models.setProvider(provider);
 		else this.models.deleteProvider(providerId);
@@ -770,6 +777,16 @@ export class ModelRuntime implements Models {
 	}
 
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
+		return this.streamSimpleForOwner(model, context, options, undefined);
+	}
+
+	/** @internal Route direct virtual-model streams for a session-scoped ModelRegistry through its owner. */
+	streamSimpleForOwner(
+		model: Model<Api>,
+		context: Context,
+		options: ModelsSimpleStreamOptions | undefined,
+		owner: object | undefined,
+	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
 			// Requests outside the agent loop are routed here. Callers sized them before routing, so
@@ -781,6 +798,7 @@ export class ModelRuntime implements Models {
 						reason: "direct",
 						thinkingLevel: options?.reasoning ?? "off",
 						signal: options?.signal,
+						owner,
 					});
 					const { maxTokens: limit } = route.model;
 					const maxTokens =
@@ -1027,18 +1045,24 @@ export class ModelRuntime implements Models {
 
 	/**
 	 * Register a virtual model under `definition.provider`, which may also list physical models or
-	 * several virtual models. Re-registering the same provider and id replaces the virtual model.
+	 * several virtual models. Re-registering the same provider and id replaces the active virtual
+	 * model (latest wins). When `owner` is provided, earlier owners' registrations are retained on
+	 * a stack and restored when `owner` unregisters or releases its registrations.
 	 * Throws when the id belongs to a physical model of that provider.
 	 */
-	registerVirtualModel(definition: VirtualModelDefinition): void {
+	registerVirtualModel(definition: VirtualModelDefinition, owner?: object): void {
 		const { provider: providerId, id } = definition;
 		if (!providerId.trim() || !id.trim()) throw new Error("Virtual model provider and id must not be empty.");
 		const existing = this.models.getModel(providerId, id);
 		if (existing && !isVirtualModel(existing)) {
 			throw new Error(`Virtual model ${providerId}/${id} conflicts with a physical model.`);
 		}
-		const models = this.virtualModels.get(providerId) ?? new Map<string, RegisteredVirtualModel>();
-		models.set(id, { model: createVirtualModel(definition), route: (request) => definition.route(request) });
+		const models = this.virtualModels.get(providerId) ?? new Map<string, RegisteredVirtualModel[]>();
+		const stack = models.get(id) ?? [];
+		const existingIndex = stack.findIndex((entry) => entry.owner === owner);
+		if (existingIndex !== -1) stack.splice(existingIndex, 1);
+		stack.push({ owner, model: createVirtualModel(definition), route: (request) => definition.route(request) });
+		models.set(id, stack);
 		this.virtualModels.set(providerId, models);
 		if (!this.recomposeProvider(providerId) && !this.snapshot.configuredProviders.has(providerId)) {
 			// A provider of only virtual models needs no credentials. Mark it configured now: session
@@ -1051,11 +1075,49 @@ export class ModelRuntime implements Models {
 		void this.refresh({ allowNetwork: false });
 	}
 
-	unregisterVirtualModel(providerId: string, id: string): void {
+	unregisterVirtualModel(providerId: string, id: string, owner?: object): void {
 		const models = this.virtualModels.get(providerId);
-		if (!models?.delete(id)) return;
-		if (models.size === 0) this.virtualModels.delete(providerId);
+		if (!models) return;
+		if (owner !== undefined) {
+			const stack = models.get(id);
+			if (!stack) return;
+			const index = stack.findIndex((entry) => entry.owner === owner);
+			if (index === -1) return;
+			const wasTop = index === stack.length - 1;
+			stack.splice(index, 1);
+			if (stack.length === 0) models.delete(id);
+			if (models.size === 0) this.virtualModels.delete(providerId);
+			if (!wasTop) return;
+		} else {
+			if (!models.delete(id)) return;
+			if (models.size === 0) this.virtualModels.delete(providerId);
+		}
 		this.recomposeProvider(providerId);
+		this.updateModelSnapshot();
+		void this.refresh({ allowNetwork: false });
+	}
+
+	/**
+	 * Release every virtual model registered by `owner`, restoring any earlier registration for
+	 * the same model id. Used when a session is disposed or its extensions reload (#12770).
+	 */
+	releaseVirtualModels(owner: object): void {
+		const affectedProviders: string[] = [];
+		for (const [providerId, models] of this.virtualModels) {
+			let activeChanged = false;
+			for (const [id, stack] of models) {
+				const index = stack.findIndex((entry) => entry.owner === owner);
+				if (index === -1) continue;
+				const wasTop = index === stack.length - 1;
+				stack.splice(index, 1);
+				if (stack.length === 0) models.delete(id);
+				if (wasTop) activeChanged = true;
+			}
+			if (models.size === 0) this.virtualModels.delete(providerId);
+			if (activeChanged) affectedProviders.push(providerId);
+		}
+		if (affectedProviders.length === 0) return;
+		for (const providerId of affectedProviders) this.recomposeProvider(providerId);
 		this.updateModelSnapshot();
 		void this.refresh({ allowNetwork: false });
 	}
@@ -1067,7 +1129,8 @@ export class ModelRuntime implements Models {
 	 *
 	 * `previous` reports the latest successful response in `messages`. A retry passes the failed
 	 * response as `options.failed`; `messages` no longer contains it. `options.state` is the router
-	 * state stored by the caller, which also stores the returned state.
+	 * state stored by the caller, which also stores the returned state. When `options.owner` is set,
+	 * that owner's registration is preferred over later owners sharing the runtime.
 	 */
 	async resolveModel(
 		model: Model<Api>,
@@ -1078,12 +1141,16 @@ export class ModelRuntime implements Models {
 			signal?: AbortSignal;
 			failed?: AssistantMessage;
 			state?: unknown;
+			owner?: object;
 		},
 	): Promise<ModelRoute> {
 		const name = `Virtual model ${model.provider}/${model.id}`;
-		const virtual = this.virtualModels.get(model.provider)?.get(model.id);
+		const stack = this.virtualModels.get(model.provider)?.get(model.id);
+		const virtual =
+			(options.owner !== undefined ? stack?.find((entry) => entry.owner === options.owner) : undefined) ??
+			stack?.at(-1);
 		if (!virtual) throw new Error(`${name} is not registered.`);
-		const { failed, ...request } = options;
+		const { failed, owner: _owner, ...request } = options;
 		const latest = findLatestResponse(messages);
 		const previousModel = latest && this.getPhysicalModel(latest.provider, latest.model);
 		// A failed routing attempt names the virtual model; there is no physical request to report.
