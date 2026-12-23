@@ -1,7 +1,13 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
-import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall, retryDelayMs } from "../src/utils/retry.ts";
+import {
+	isRetryableAssistantError,
+	isTerminalProviderLimitError,
+	type RetryPolicy,
+	retryAssistantCall,
+	retryDelayMs,
+} from "../src/utils/retry.ts";
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
@@ -208,6 +214,15 @@ describe("provider retry classification", () => {
 		const errorMessage =
 			'OpenAI API error (429): {"code":"subscription_sharing_workplace_individual_usage_limit_exceeded","message":"Usage limit reached."}';
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+
+	it("classifies terminal provider limit errors consistently", () => {
+		expect(isTerminalProviderLimitError('{"code":"subscription_sharing_usage_limit_exceeded"}')).toBe(true);
+		expect(
+			isTerminalProviderLimitError('{"code":"subscription_sharing_workplace_individual_usage_limit_exceeded"}'),
+		).toBe(true);
+		expect(isTerminalProviderLimitError("429 insufficient_quota")).toBe(true);
+		expect(isTerminalProviderLimitError('{"code":"rate_limit_exceeded"}')).toBe(false);
 	});
 
 	it.each([

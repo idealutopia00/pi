@@ -28,8 +28,9 @@ afterEach(() => {
 	}
 	closeOpenAICodexWebSocketSessions();
 	resetOpenAICodexWebSocketDebugStats();
-	vi.useRealTimers();
+	// Restore spies before real timers so a spy created under fake timers cannot put fake setTimeout back.
 	vi.restoreAllMocks();
+	vi.useRealTimers();
 });
 
 function mockToken(accountId = "acc_test"): string {
@@ -3207,5 +3208,61 @@ describe("openai-codex streaming", () => {
 		const result = await resultPromise;
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
+	});
+
+	it.each([
+		[400, JSON.stringify({ error: { code: "invalid_request_error", message: "Bad request payload" } })],
+		[401, JSON.stringify({ error: { code: "invalid_api_key", message: "Unauthorized" } })],
+		[403, JSON.stringify({ error: { code: "forbidden", message: "Forbidden" } })],
+		[429, JSON.stringify({ error: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit reached" } })],
+		[
+			429,
+			JSON.stringify({
+				error: { code: "subscription_sharing_workplace_individual_usage_limit_exceeded", message: "Admin cap" },
+			}),
+		],
+		[429, JSON.stringify({ error: { code: "insufficient_quota", message: "Quota exhausted" } })],
+	])("does not retry non-retryable SSE HTTP %i responses", async (status, bodyText) => {
+		const token = mockToken();
+		const fetchMock = vi.fn(
+			async () => new Response(bodyText, { status, headers: { "content-type": "application/json" } }),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const result = await streamOpenAICodexResponses(
+			buildCodexModel("gpt-5.1-codex"),
+			normalizeContext({ messages: [{ role: "user", content: "Hi", timestamp: 1 }] }),
+			{ apiKey: token, transport: "sse", maxRetries: 3 },
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("still retries SSE network errors up to maxRetries", async () => {
+		vi.useFakeTimers();
+		const token = mockToken();
+		let calls = 0;
+		const fetchMock = vi.fn(async () => {
+			calls++;
+			if (calls === 1) throw new TypeError("fetch failed");
+			return new Response(buildSSEPayload({ status: "completed" }), {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const resultPromise = streamOpenAICodexResponses(
+			buildCodexModel("gpt-5.1-codex"),
+			normalizeContext({ messages: [{ role: "user", content: "Hi", timestamp: 1 }] }),
+			{ apiKey: token, transport: "sse", maxRetries: 2 },
+		).result();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersToNextTimerAsync();
+		const result = await resultPromise;
+
+		expect(result.stopReason).toBe("stop");
+		expect(calls).toBe(2);
 	});
 });
